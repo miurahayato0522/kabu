@@ -21,12 +21,13 @@ def review(c,now,observations=None,status=None):
     out=[]
     for code,name in c['symbols'].items():
         snapshots=[r for r in seen if r['symbol'][:4]==code and stamp(r['fetched_at'])<=now]
-        latest=max(snapshots,key=lambda r:r['fetched_at']) if snapshots else None
+        latest=max(snapshots,key=lambda r:stamp(r['fetched_at'])) if snapshots else None
         events=latest['events'] if latest else []
         confirmed=[];error=None
         try:confirmed=ConfirmedActions(c['paths']['actions']).between(code,prior,day,now)
         except (OSError,ValueError,sqlite3.Error) as exc:error=type(exc).__name__
         out.append(dict(symbol=code,company_name=name,target_session=day,from_session=prior,
+            valid_through=day if confirmed and not error else None,
             yahoo_candidates=events,yahoo_fetched_at=latest['fetched_at'] if latest else None,
             yahoo_coverage=([latest['start'],latest['end']] if latest else None),
             jpx_candidates=None,tdnet_candidates=None,official_ir_candidates=None,
@@ -37,7 +38,7 @@ def review(c,now,observations=None,status=None):
             verified_by=None,verified_at=max((r['verified_at'] for r in confirmed),default=None),
             evidence=[r['evidence'] for r in confirmed],factor=[r['factor'] for r in confirmed],
             effective_day=None,correction_status='unknown',confirmations=confirmed,error=error,
-            absence_confirmed=False,notice='観測0件は不存在の確認ではありません。確認対象期間・権利落日・効力日・訂正と配当を公式資料で照合してください。旧台帳には確認者/法的効力日の独立項目はありません。'))
+            absence_confirmed=bool(confirmed and all(x['kind']=='none' for x in confirmed)),notice='観測0件は不存在の確認ではありません。確認対象期間・権利落日・効力日・訂正と配当を公式資料で照合してください。旧台帳には確認者/法的効力日の独立項目はありません。'))
     return out
 
 
@@ -54,6 +55,8 @@ def main():
     else:
         for r in rows:
             print(r['symbol'],r['company_name'],'対象:',r['target_session'],r['status'])
+            print('確認期間（初日除く）',r['from_session'],'期限',r['valid_through'],'台帳根拠',r['evidence'] or '未確認')
+            print('Yahoo参考情報',r['source_status']['yahoo'],r['yahoo_fetched_at'])
             print('Yahoo観測:',len(r['yahoo_candidates']),'件 / coverage:',r['yahoo_coverage'],'/ JPX・TDnet・IR: 未確認')
             print(r['notice'])
 

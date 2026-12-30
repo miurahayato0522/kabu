@@ -113,7 +113,8 @@ def step(path, bars, ticks_path, strategy, account, now=None, stop_new=False, ac
         if actions is not None:
             for symbol in sorted(groups):
                 try:
-                    confirmations=actions.between(symbol,previous_day or prior,today,now)
+                    # Revalidate today's evidence even after a previous STEP.
+                    confirmations=actions.between(symbol,min(previous_day or prior,prior),today,now)
                 except (OSError,ValueError,sqlite3.Error) as exc:
                     # A held security cannot be valued or carried safely without the
                     # required action history.  An unheld one may be evaluated, but
@@ -123,6 +124,8 @@ def step(path, bars, ticks_path, strategy, account, now=None, stop_new=False, ac
                     corporate_blocks[symbol]=str(exc)
                     continue
                 for confirmation in confirmations:
+                    if previous_day and confirmation['day']<=previous_day:
+                        continue  # already applied
                     account.split(symbol,confirmation['factor'],confirmation['day'])
                     applied.append(confirmation)
         elif previous_day and previous_day != today and any(account.positions.values()):

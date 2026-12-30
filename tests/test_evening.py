@@ -173,7 +173,10 @@ class EveningTests(unittest.TestCase):
     def test_daily_refresh_includes_today_only_after_cutoff(self):
         self.c['network_enabled']=True
         runtime=Runtime(self.c,clock=lambda:self.now)
-        with patch('yahoo_history.fetch_frame',return_value='frame'),patch('yahoo_history.convert',return_value=[]) as convert,patch('yahoo_history.save'):
+        import pandas as pd
+        frame=pd.DataFrame({'Stock Splits':[0],'Dividends':[0]},
+            index=pd.date_range('2025-01-31',periods=1,tz='Asia/Tokyo'))
+        with patch('yahoo_history.fetch_frame',return_value=frame),patch('yahoo_history.convert',return_value=[]) as convert,patch('yahoo_history.save'):
             runtime.daily_job()
             self.assertEqual(str(convert.call_args.args[3]),'2025-02-01')
             runtime.clock=lambda:stamp('2025-01-31T15:59:00+09:00')

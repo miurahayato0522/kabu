@@ -77,7 +77,7 @@ def snapshot(c,now):
     # Display the required operating session even when the market is closed.
     check_day=calendar['today'] if calendar['is_session'] else calendar['next_session']
     for symbol in c['symbols']:
-        try:ConfirmedActions(c['paths']['actions']).between(symbol,acc.get('day') or calendar['previous_day'],check_day,now)
+        try:ConfirmedActions(c['paths']['actions']).between(symbol,min(acc.get('day') or calendar['previous_day'],calendar['previous_day']),check_day,now)
         except (OSError,ValueError,sqlite3.Error):action_errors.append(symbol)
     held_action_errors=[code for code in action_errors if acc.get('positions',{}).get(code+'0',0)]
     if held_action_errors:
@@ -94,6 +94,16 @@ def snapshot(c,now):
     ticks=rows(c['paths']['ticks'],"SELECT max(received_at) AS at FROM events WHERE source IN ('snapshot','push') AND environment='production'")
     rss=rows(c['paths']['news'],'''SELECT symbol,finished_at,status,received,error FROM fetch_runs
         WHERE id IN (SELECT max(id) FROM fetch_runs GROUP BY symbol) ORDER BY symbol''')
+    successes={r['symbol']:r['last_ok'] for r in rows(c['paths']['news'],
+        "SELECT symbol,max(finished_at) last_ok FROM fetch_runs WHERE status='ok' GROUP BY symbol")}
+    saved=rows(c['paths']['runtime'],"SELECT value FROM runtime_meta WHERE key='rss_schedule'")
+    schedule=json.loads(saved[0]['value']) if saved else {}
+    for r in rss:
+        feed=schedule.get('feeds',{}).get(r['symbol'],{})
+        last=feed.get('success',successes.get(r['symbol']))
+        r.update(last_success=last,fresh=bool(last and r['status']=='ok' and
+                 0<=(now-stamp(last)).total_seconds()<=2*c['intervals']['news']),
+                 next_at=max(feed['due'],schedule['gate']) if feed else None)
     return dict(at=now.isoformat(),at_jst=local.isoformat(),calendar=calendar,
         bot_state=('稼働中・一部ジョブ失敗' if errors else '直近のハートビートあり（稼働の目安）') if active else '停止中または応答なし・起動未確認',heartbeat=heartbeat,
         market_state='取引時間内' if market else '市場時間外',
@@ -117,6 +127,6 @@ def display(s):
               f"予算: {q['budget']}",f"仮想口座: 評価日時 {a.get('at')} / 資産 {a.get('equity')} / 現金 {a.get('cash')}",
               f"保有: {a['positions']} / 実現損益 {a.get('realized')} / 評価損益 {a.get('unrealized')}"]
     lines += ['注意: '+x for x in s['warnings']+s['errors']+s['stop_new_reasons']]
-    lines += [f"RSS {r['symbol']}: {r['status']} / 受信 {r['received']}件 / {r['finished_at']}" for r in s['rss_queries']]
+    lines += [f"RSS {r['symbol']}: {r['status']} / 受信 {r['received']}件 / 最終成功 {r['last_success']} / 鮮度 {r['fresh']} / 次回以降 {r['next_at']}" for r in s['rss_queries']]
     lines += [f"ログ {x['at_jst']} {x['job']} {x['status']} {x['detail']}" for x in s['logs']]
     return '\n'.join(lines)

@@ -33,6 +33,14 @@ def update(c, now, symbols=None, fetch=None, pause=time.sleep):
             r['last_good'] = latest(c['paths']['prices'], code)
             r['stage'] = 'fetch'
             frame = fetch(code, start, local.date())
+            r['stage']='observe'
+            from action_candidates import observe,store
+            observations=Path(c['paths']['actions']).with_suffix('.observations.sqlite3')
+            if observations.resolve() in {Path(v).resolve() for v in c['paths'].values()}:
+                raise ValueError('Observation path collision')
+            record=observe(frame,code,start,local.date(),datetime.now(timezone.utc).isoformat())
+            store(observations,record)
+            r['observed_through']=record['end']
             if hasattr(frame,'columns'):
                 r['received_count']=len(frame)
                 r['received_last_day']=str(frame.index[-1].date()) if len(frame) else None
@@ -74,6 +82,9 @@ def main():
         if not symbols: print('No failed symbols');return
         if not set(symbols)<=set(c['symbols']):p.error('Retry symbols outside watch list')
     c['paths']['prices']=str(args.db.resolve())
+    c['paths']['actions']=str(args.db.resolve())+'.isolated.actions'
+    obs=Path(c['paths']['actions']).with_suffix('.observations.sqlite3')
+    if obs in protected or obs==args.report.resolve():p.error('Observation output collision')
     import yfinance as yf
     yf.set_tz_cache_location(str(args.db.resolve().parent/'yfinance_cache'))
     with process_lock(str(args.db)+'.lock'):

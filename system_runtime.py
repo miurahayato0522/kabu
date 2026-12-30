@@ -87,8 +87,7 @@ def connect(path):
     return db
 
 
-def collect_topics(c):
-    from news_collector import collect,connect as news_connect
+def rss_queries(c):
     queries=dict(c['symbols'])
     for topic in c['topics']:
         # Legacy space-separated keyword lists were incorrectly quoted as one phrase.
@@ -97,14 +96,24 @@ def collect_topics(c):
             raise ValueError('Topic queries must be a nonempty list of searches')
         for i,query in enumerate(terms):
             queries['@'+topic['scope']+':'+topic['id']+':'+str(i)]=query
+    return queries
+
+
+def collect_topics(c,queries=None):
+    from news_collector import collect,connect as news_connect
+    queries=queries or rss_queries(c)
     with closing(news_connect(c['paths']['news'])) as db,db:
         db.execute('CREATE TABLE IF NOT EXISTS query_scopes(query_key TEXT PRIMARY KEY,scope TEXT,query TEXT)')
         for key,q in queries.items():
             scope=key[1:].split(':')[0] if key.startswith('@') else 'company'
             db.execute('INSERT OR REPLACE INTO query_scopes VALUES (?,?,?)',(key,scope,q))
-    failures=collect(c['paths']['news'],queries)
-    if failures:
-        raise ValueError('One or more RSS queries failed; coverage unknown')
+    runs=[]
+    failures=collect(c['paths']['news'],queries,results=runs)
+    complete=sum(r['status']=='ok' for r in runs)
+    usable=any(r['status']!='failed' for r in runs)
+    status='ok' if not failures and complete==len(queries) else ('partial' if usable else 'failed')
+    return dict(status=status,expected=len(queries),complete=complete,
+                issues=[r for r in runs if r['status']!='ok'])
 
 
 def candidates(c,now):
@@ -144,6 +153,7 @@ class Runtime:
         self.c,self.hooks=c,hooks or {}
         self.clock=clock or (lambda:datetime.now(timezone.utc))
         self.client=None
+        self.password_rejected=False
 
     def log(self,db,job,status,detail):
         db.execute('INSERT INTO logs(at,job,status,detail) VALUES (?,?,?,?)',
@@ -157,28 +167,34 @@ class Runtime:
         cal=xcals.get_calendar('XTKS',start=str(day-timedelta(days=10)),end=str(day+timedelta(days=10)))
         return str(day) in {str(d.date()) for d in cal.sessions} and any(a<=now.astimezone(JST).strftime('%H:%M')<=b for a,b in self.c['trading_hours'])
 
-    def price_job(self):
-        from kabu_collector import KabuClient,Recorder
+    def _login_prices(self,previous=None):
+        from quote_check import login,QuoteFailure
+        if self.password_rejected:
+            raise QuoteFailure('PASSWORD_MISMATCH: KABU_API_PASSWORDを確認し、Botを再起動してください。再送停止中')
+        self.client,info=login(self.c)
         if self.client is None:
-            secret=os.environ.get('KABU_API_PASSWORD')
-            if not secret:
-                raise ValueError('KABU_API_PASSWORD is not set')
-            self.client=KabuClient('production')
-            try:
-                self.client.authenticate(secret)
-            except Exception:
-                self.client=None
-                raise
+            self.password_rejected=info.get('reason')=='PASSWORD_MISMATCH'
+            if previous is not None:info['previous']=previous
+            raise QuoteFailure(encode(info))
+
+    def price_job(self):
+        from kabu_collector import Recorder
+        from quote_check import receive,QuoteFailure
+        reused=self.client is not None
+        if self.client is None:
+            self._login_prices()
         recorder=Recorder(Path(self.c['paths']['ticks']),'production')
         try:
             for symbol in self.c['symbols']:
-                quote=self.client.board(symbol)
-                from daily_backtest import positive
-                if (quote.get('Symbol')!=symbol or quote.get('Exchange')!=1 or
-                    not positive(quote.get('CurrentPrice')) or
-                    not 0<=(self.clock()-stamp(quote['CurrentPriceTime'])).total_seconds()<=60):
-                    raise ValueError('Invalid or stale live quote')
-                recorder.write('snapshot',quote)
+                quote,row=receive(self.client,symbol,self.clock)
+                if reused and row.get('reason')=='TOKEN_INVALID' and row.get('http_status') in (401,403):
+                    reused=False
+                    self.client=None
+                    self._login_prices(row)
+                    quote,row=receive(self.client,symbol,self.clock)
+                if row['status']!='PASS':
+                    raise QuoteFailure(encode(row))
+                recorder.write('snapshot',quote,received_at=row['received_at'])
         except Exception:
             self.client=None  # Reauthenticate on the next scheduled attempt, without logging secrets.
             raise
@@ -247,7 +263,7 @@ class Runtime:
         from corporate_actions import ConfirmedActions
         now=self.clock()
         price_health=db.execute("SELECT status,finished_at FROM jobs WHERE name='prices'").fetchone()
-        if not price_health or price_health[0]!='ok' or not price_health[1] or (now-stamp(price_health[1])).total_seconds()>self.c['intervals']['prices']*2:
+        if not price_health or price_health[0]!='ok' or not price_health[1] or not 0<=(now-stamp(price_health[1])).total_seconds()<=self.c['intervals']['prices']*2:
             raise ValueError('Price collection failed/missing/stale; paper account paused')
         last=db.execute("SELECT status,finished_at FROM jobs WHERE name='news'").fetchone()
         pending=db.execute("""SELECT count(*) FROM analysis_queue q WHERE
@@ -255,7 +271,7 @@ class Runtime:
             (SELECT 1 FROM queue_exclusions e WHERE e.id=q.id AND e.reason IN ('old_published_at','old_first_seen_at'))))
             AND updated_at>=?""",
                            ((now-timedelta(days=7)).isoformat(),)).fetchone()[0]
-        healthy=bool(last and last[0]=='ok' and last[1] and (now-stamp(last[1])).total_seconds()<=self.c['intervals']['news']*2 and not pending)
+        healthy=bool(last and last[0]=='ok' and last[1] and 0<=(now-stamp(last[1])).total_seconds()<=self.c['intervals']['news']*2 and not pending)
         coverage=[last[1],now.isoformat()] if healthy else None
         news=NewsStore(self.c['paths']['ai'] if Path(self.c['paths']['ai']).is_file() else None,coverage)
         news.coverage_policy='runtime-last-successful-poll-v1'
@@ -282,6 +298,10 @@ class Runtime:
                 db.execute("INSERT OR REPLACE INTO runtime_meta VALUES ('heartbeat',?)",(self.clock().isoformat(),));db.commit()
             for name in ('news','documents','daily','prices','analysis','paper'):
                 now=self.clock()
+                if name=='news' and getattr(self,'rss_pool',None) and self.c['network_enabled']:
+                    from rss_schedule import poll
+                    poll(self,db,now)
+                    continue
                 row=db.execute('SELECT next_at FROM jobs WHERE name=?',(name,)).fetchone()
                 local=now.astimezone(JST)
                 evening_daily=(name=='daily' and local.hour>=16 and db.execute("SELECT value FROM runtime_meta WHERE key='evening_daily_attempt'").fetchone()!=(str(local.date()),))
@@ -302,7 +322,7 @@ class Runtime:
                         self.log(db,name,'OFFLINE','network disabled')
                         if name=='news':
                             raise ValueError('News coverage unavailable in offline mode')
-                    elif name=='news': collect_topics(self.c)
+                    elif name=='news': outcome=collect_topics(self.c)
                     elif name=='documents': self.document_job(db)
                     elif name=='daily': outcome=self.daily_job()
                     elif name=='prices': self.price_job()
@@ -314,7 +334,7 @@ class Runtime:
                         self.log(db,'discovery','DRY_RUN' if self.c['dry_run'] else 'completed',
                                  f"candidates={discovery['candidates']} api_calls={discovery['api_calls']}")
                     status,detail='ok','completed'
-                    if name=='daily' and outcome is not None:
+                    if name in ('news','daily') and outcome is not None:
                         status,detail=outcome['status'],encode(outcome)
                     elif name=='paper' and outcome is not None:
                         detail=encode(dict(orders=len(outcome['orders']),fills=len(outcome['fills']),
@@ -327,6 +347,8 @@ class Runtime:
                         status,detail='offline','network disabled'
                 except Exception as exc:
                     status,detail='failed',type(exc).__name__
+                    from quote_check import QuoteFailure
+                    if isinstance(exc,QuoteFailure):detail=str(exc)
                     # Do not log arbitrary exception bodies, which may contain credentials/URLs.
                     if isinstance(exc,BudgetError):
                         detail='budget_limit_or_unresolved_reservation'
@@ -348,13 +370,20 @@ class Runtime:
 
 def run_config(path,once=False):
     c=read_config(path)
-    with process_lock(c['paths']['runtime']+'.lock'):
+    from concurrent.futures import ThreadPoolExecutor
+    with process_lock(c['paths']['runtime']+'.lock'), ThreadPoolExecutor(max_workers=1) as pool:
         runtime=Runtime(c)
+        runtime.rss_pool=pool
         print('PAPER ONLY / DRY_RUN='+str(c['dry_run'])+' / Ctrl+C to stop',flush=True)
         try:
             while True:
                 runtime.cycle()
-                if once:return
+                if once:
+                    if getattr(runtime,'rss_future',None):
+                        from rss_schedule import poll
+                        with closing(connect(c['paths']['runtime'])) as db:
+                            poll(runtime,db,runtime.clock(),finish=True)
+                    return
                 time.sleep(1)
         except KeyboardInterrupt:
             print('Stopped; state saved. Restart with the same config.')

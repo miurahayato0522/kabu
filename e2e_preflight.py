@@ -8,6 +8,38 @@ def _stage(name,status,detail=''):
     return dict(name=name,status=status,detail=detail)
 
 
+def execution(path,now):
+    import json
+    from system_status import rows
+    def latest(condition):
+        found=rows(path,"SELECT kind,at,payload FROM system_events WHERE julianday(at)<=julianday(?) AND "+condition+
+                   " ORDER BY julianday(at) DESC,rowid DESC LIMIT 1",(now.isoformat(),))
+        if not found:return {}
+        r=found[0]
+        return dict(json.loads(r['payload']),kind=r['kind'],at=r['at'])
+    last=latest('1')
+    step=latest("kind='STEP' AND json_array_length(payload,'$.decisions')>0")
+    decisions=[]
+    for d in step.get('decisions',[]):
+        p=d['prediction'];code=p['symbol']
+        reasons=list(p['reasons'])
+        if p.get('error'):reasons.append(p['error'])
+        if code in step.get('corporate_action_blocks',{}):reasons.append('企業行動未確認')
+        if step.get('new_buys_blocked'):reasons.append('新規買い停止')
+        decisions.append(dict(symbol=code,action=d['action'],reasons=reasons))
+    if not last:state='NOT_REACHED'
+    elif last['kind']=='ERROR':
+        state='SAFETY_STOP' if str(last.get('error')).startswith(('Price collection','Corporate','Stale','Missing live','Collector disconnected','Latest completed')) else 'SYSTEM_ERROR'
+    elif any(d['action']=='ERROR' for d in last['decisions']):state='SYSTEM_ERROR'
+    elif last['fills']:state='FILLED'
+    elif last['new_buys_blocked'] or any(o['status']=='REJECTED' for o in last['orders']):state='SAFETY_STOP'
+    elif last['pending']:state='PENDING'
+    elif last.get('corporate_action_blocks'):state='SYMBOL_BLOCKS'
+    else:state='NO_TRADE' if last['decisions'] else 'NO_NEW_DECISION'
+    return dict(status=state,at=last.get('at'),error=last.get('error'),decision_at=step.get('at'),
+                decisions=decisions,orders=last.get('orders',[]),blocks=last.get('corporate_action_blocks',{}))
+
+
 def build(c,now=None):
     """Inspect persisted state only.  No API call, order, or database write."""
     from system_status import snapshot
@@ -48,7 +80,7 @@ def build(c,now=None):
             quote_status,quote_detail='BLOCKED',str(exc)
     stages.append(_stage('current_price',quote_status,quote_detail))
     action_day=cal['today'] if cal['is_session'] else cal['next_session']
-    action_from=account.get('day') or cal['previous_day'];actions={};held_blocks=[]
+    action_from=min(account.get('day') or cal['previous_day'],cal['previous_day']);actions={};held_blocks=[]
     for code in c['symbols']:
         try:
             ConfirmedActions(c['paths']['actions']).between(code,action_from,action_day,now)
@@ -61,23 +93,26 @@ def build(c,now=None):
     stages.append(_stage('corporate_action',action_status,action_detail))
     prerequisites=not daily_bad and s['news_coverage'] and quote_status=='PASS' and not held_blocks
     if not prerequisites:
-        integration='NOT_REACHED';risk='NOT_REACHED';paper='NOT_REACHED';ledger='NOT_REACHED'
+        integration=risk=paper=ledger='WAITING_MARKET' if quote_status=='WAITING_MARKET' else 'BLOCKED'
     else:
         integration='READY';risk='READY';paper='READY';ledger='READY'
     stages += [_stage('integration',integration,'saved AI results flow through BusinessImpactStrategy'),
                _stage('risk',risk,'existing limits are unchanged'),
                _stage('paper_decision',paper,'NO_TRADE is a successful decision-engine result'),
                _stage('paper_ledger',ledger,'writes only when the user runs the paper cycle'),
-               _stage('report','PASS','evening-report uses saved data')]
+               _stage('report','READY','evening-report uses saved data')]
     for x in stages:
         if x['status'] in ('BLOCKED','WAITING_MARKET','NOT_REACHED'):
             blockers.append(x['name']+': '+x['detail'])
+    blockers.extend(s['stop_new_reasons'])
+    if all(v!='CONFIRMED' for v in actions.values()):blockers.append('企業行動確認済み銘柄なし')
     executable=not blockers and ai_status=='READY'
     return dict(at=now.isoformat(),bot_state=s['bot_state'],daily_by_symbol=s['daily_by_symbol'],
         news_queue=q['counts'],fresh_trial_articles=[dict(id=a['id'],title=a['title'],category=a['quality']['category']) for a in fresh[:10]],
         dry_run=c['dry_run'],network_enabled=c['network_enabled'],api_rates_configured=budget.get('rates_configured'),
         api_budget=budget,openai_api_key_set=key_set,current_quote=dict(status=quote_status,detail=quote_detail,last_received_at=s['last_tick_received_at']),
         corporate_actions=actions,account=account,stages=stages,e2e_executable=executable,blockers=blockers,
+        last_execution=execution(c['paths']['ledger'],now),
         notice='Read-only: no API request, order, or SQLite write was performed.')
 
 
@@ -89,5 +124,10 @@ def display(result):
            'AI queue: '+str(result['news_queue'])+' / fresh trial candidates: '+str(len(result['fresh_trial_articles'])),
            'Quote: '+result['current_quote']['status']+' / '+result['current_quote']['detail']]
     lines += [x['name'].ljust(18)+' '+x['status']+' '+x['detail'] for x in result['stages']]
+    x=result['last_execution']
+    lines.append(f"直近の仮想口座処理 {x['at']} {x['status']} {x['error'] or ''}")
+    lines.append(f"前回判断 {x['decision_at']} {len(x['decisions'])}件")
+    lines.extend(f"{d['symbol']} {d['action']} {' / '.join(d['reasons'])}" for d in x['decisions'])
+    lines.extend(f"{k} 現在の企業行動確認待ち" for k,v in result['corporate_actions'].items() if v!='CONFIRMED')
     if result['blockers']:lines += ['Blockers:']+['- '+x for x in result['blockers']]
     return '\n'.join(lines)

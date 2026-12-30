@@ -10,6 +10,8 @@ import sqlite3
 import time
 import urllib.parse
 import urllib.request
+import urllib.error
+from http.client import HTTPException
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent
@@ -35,18 +37,25 @@ def fetch(url):
     return payload
 
 
-def parse_feed(payload):
+def parse_feed(payload, issues=None):
     if len(payload) > MAX_BYTES or b'<!DOCTYPE' in payload.upper() or b'<!ENTITY' in payload.upper():
         raise ValueError('RSSのサイズまたはXML宣言が不正')
     root = ET.fromstring(payload)
     if root.tag != 'rss' or root.find('channel') is None:
         raise ValueError('RSS形式ではありません')
     articles, rejected = [], 0
-    for item in root.findall('./channel/item'):
+    for index,item in enumerate(root.findall('./channel/item'),1):
         title = (item.findtext('title') or '').strip()
         url = (item.findtext('link') or '').strip()
-        parsed = urllib.parse.urlsplit(url)
-        if not title or parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        key = hashlib.sha256((url or title).encode()).hexdigest()
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            valid = parsed.scheme in ('http','https') and parsed.hostname and parsed.port != 0
+        except ValueError:
+            valid = False
+        if not title or not valid:
+            if issues is not None:
+                issues.append(dict(index=index,id=key,reason='invalid_url' if not valid else 'missing_title'))
             rejected += 1
             continue
         raw_date = item.findtext('pubDate') or ''
@@ -60,7 +69,8 @@ def parse_feed(payload):
             except (TypeError, ValueError, OverflowError):
                 quality = 'invalid'
         # 同一URLは銘柄検索をまたいで1記事。同じ事件の別URLまでは統合しない。
-        key = hashlib.sha256(url.encode()).hexdigest()
+        if quality!='ok' and issues is not None:
+            issues.append(dict(index=index,id=key,reason=quality+'_date'))
         articles.append({'id': key, 'title': title, 'url': url,
                          'publisher': item.findtext('source') or '',
                          'published_at': published, 'published_raw': raw_date,
@@ -113,32 +123,68 @@ def save(db, articles, symbol, query, observed):
     return inserted
 
 
-def collect(path, symbols, fetcher=fetch, sleep=time.sleep):
+def collect(path, symbols, fetcher=fetch, sleep=time.sleep, *, results=None):
     failures = 0
     with closing(connect(path)) as db:
         for index, (symbol, name) in enumerate(symbols.items()):
             if index:
                 sleep(2)
             started, url = now(), feed_url(name, exact=not symbol.startswith('@'))
+            issues=[]
+            stage='fetch'
             try:
-                articles, rejected = parse_feed(fetcher(url))
-                if rejected:
-                    raise ValueError('RSSに不正な項目があります。完全な空結果として扱いません')
+                payload=fetcher(url)
+                stage='parse'
+                articles, rejected = parse_feed(payload,issues)
                 observed = now()
+                stage='save'
                 with db:
-                    inserted = save(db, articles, symbol, name, observed)
+                    db.execute('BEGIN')
+                    inserted=usable=0
+                    for article in articles:
+                        db.execute('SAVEPOINT article')
+                        try:
+                            count=save(db,[article],symbol,name,observed)
+                        except (sqlite3.IntegrityError,sqlite3.DataError) as exc:
+                            db.execute('ROLLBACK TO article')
+                            rejected+=1
+                            issues.append(dict(id=article['id'],stage='save',reason=type(exc).__name__))
+                        else:
+                            inserted+=count
+                            usable+=int(article['date_quality']=='ok')
+                        finally:
+                            db.execute('RELEASE article')
+                    status='ok' if not issues else ('partial' if usable else 'failed')
+                    detail=dict(stage='item',issues=issues) if issues else None
                     db.execute('''INSERT INTO fetch_runs
                         (symbol,feed_url,started_at,finished_at,status,received,inserted,rejected,error)
                         VALUES (?,?,?,?,?,?,?,?,?)''',
-                        (symbol,url,started,observed,'ok',len(articles),inserted,rejected,None))
-                print(f'{symbol} {name}: 受信{len(articles)}件 / 新規{inserted}件 / 不正項目{rejected}件', flush=True)
-            except (OSError, ValueError, ET.ParseError) as exc:
+                        (symbol,url,started,now(),status,len(articles),inserted,rejected,json.dumps(detail) if detail else None))
+                failures+=int(status!='ok')
+                print(f'{symbol} {status}: 受信{len(articles)}件 / 新規{inserted}件 / 要確認{len(issues)}件', flush=True)
+            except (OSError, HTTPException, ValueError, ET.ParseError,sqlite3.Error) as exc:
                 failures += 1
+                status='failed'
+                detail=dict(stage=stage,error=type(exc).__name__)
+                if isinstance(exc,urllib.error.HTTPError):
+                    detail['http_status']=exc.code
+                    retry=(exc.headers or {}).get('Retry-After')
+                    if retry:
+                        try:
+                            if retry.strip().isdigit():detail['retry_seconds']=int(retry)
+                            else:detail['retry_date']=parsedate_to_datetime(retry).astimezone(timezone.utc).isoformat()
+                        except (ValueError,OverflowError,TypeError):pass
+                    exc.close()
+                if isinstance(exc,urllib.error.URLError):detail['cause']=type(exc.reason).__name__
+                if isinstance(exc,ET.ParseError):detail['position']=exc.position
+                if isinstance(exc,sqlite3.Error):detail['sqlite']=getattr(exc,'sqlite_errorname',None)
                 with db:
                     db.execute('''INSERT INTO fetch_runs
                         (symbol,feed_url,started_at,finished_at,status,error) VALUES (?,?,?,?,?,?)''',
-                        (symbol,url,started,now(),'failed',type(exc).__name__))
+                        (symbol,url,started,now(),'failed',json.dumps(detail)))
                 print(f'{symbol}: 取得失敗 {type(exc).__name__}（次の銘柄へ続行）', flush=True)
+            if results is not None:
+                results.append(dict(symbol=symbol,status=status,detail=detail))
     return failures
 
 

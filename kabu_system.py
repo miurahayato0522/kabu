@@ -38,7 +38,7 @@ def news_store(args):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command',choices=['normalize','train','evaluate','compare','predict','paper-step','paper-report','run','run-status','evening-report','analysis-preview','daily-refresh','e2e-preflight','quote-check'])
+    p.add_argument('command',choices=['normalize','train','evaluate','compare','predict','paper-step','paper-report','run','run-status','evening-report','analysis-preview','daily-refresh','e2e-preflight','quote-check','auth-check'])
     p.add_argument('--config',type=Path,default=ROOT/'config/paper.json')
     p.add_argument('--once',action='store_true',help='自動運転を1巡だけ実行')
     p.add_argument('--actions-db',type=Path,help='確認済み企業行動の台帳')
@@ -98,6 +98,12 @@ def main(argv=None):
             result=build(read_config(args.config),datetime.now(timezone.utc))
             print(encode(result) if args.json else display(result))
             return 0 if result['e2e_executable'] else 1
+        if args.command=='auth-check':
+            from system_runtime import read_config
+            from quote_check import login
+            result=login(read_config(args.config),interactive=True)[1]
+            print(encode(result))
+            return 0 if result['status']=='PASS' else 1
         if args.command=='quote-check':
             from system_runtime import read_config
             from quote_check import check

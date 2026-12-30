@@ -13,9 +13,11 @@ from jquants_history import symbol_code
 
 def observe(frame,symbol,start,end,at):
     if frame.empty or frame.index.tz is None:raise ValueError('Empty or timezone-less action response')
-    events=[]
+    events=[];days=[]
     for stamp,row in frame.iterrows():
         day=str(stamp.tz_convert('Asia/Tokyo').date())
+        if not str(start)<=day<=str(end):raise ValueError('Unexpected observation date')
+        days.append(day)
         for column,kind in [('Stock Splits','split'),('Dividends','dividend')]:
             number=float(row[column])
             if not math.isfinite(number) or number<0:raise ValueError('Invalid action value')
@@ -25,7 +27,7 @@ def observe(frame,symbol,start,end,at):
                 factor=1/number if kind=='split' else None,amount=number if kind=='dividend' else None,
                 source='https://finance.yahoo.com/quote/'+symbol[:4]+'.T/history/',
                 fetched_at=at,verified_at=None,status='unconfirmed',correction_status='unknown'))
-    return dict(symbol=symbol_code(symbol),start=str(start),end=str(end),fetched_at=at,
+    return dict(symbol=symbol_code(symbol),start=min(days),end=max(days),fetched_at=at,
         source='yahoo',status='unconfirmed',absence_confirmed=False,events=events)
 
 

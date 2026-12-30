@@ -1,5 +1,11 @@
 # kabuステーション 株価収集基盤
 
+[年末点検・隔離売買試験・企業行動とRSS再試行の手順](docs/PAPER_RECOVERY.md)
+
+~~~powershell
+python -B -m unittest discover -s tests -p test_paper_roundtrip.py -v
+~~~
+
 ## E2E仮想売買パイプラインの事前確認（2026-09-27）
 
 保存済み日足・ニュース・AI結果・チャート・現在値・企業行動・リスク・仮想口座を、書き込まずに一括確認できます。

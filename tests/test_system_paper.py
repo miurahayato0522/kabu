@@ -41,6 +41,8 @@ class PaperAccountTests(unittest.TestCase):
             self.assertEqual(result['positions']['72030'],100)
             self.assertNotIn('83060',result['positions'])
             self.assertIn('83060',first['corporate_action_blocks'])
+            self.assertIn('83060',result['corporate_action_blocks'])
+            self.assertFalse(any(d['prediction']['symbol']=='83060' for d in result['pending']))
             blocked=next(d for d in first['decisions'] if d['prediction']['symbol']=='83060')
             self.assertEqual(blocked['action'],'NO_TRADE')
 

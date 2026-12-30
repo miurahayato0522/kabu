@@ -12,10 +12,31 @@ import time
 from datetime import datetime, timezone
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 
 
 class CollectorError(Exception):
     pass
+
+
+class RequestError(CollectorError):
+    """Only locally generated messages and numeric codes, never response text."""
+    def __init__(self, stage, message, http_status=None, api_code=None, result_code=None, reason=None):
+        reason = {
+            4001007: 'LOGIN_REQUIRED',
+            4001017: 'LOGIN_REQUIRED',
+            4001008: 'API_UNAVAILABLE',
+            4001009: 'TOKEN_INVALID',
+            4001013: 'PASSWORD_MISMATCH',
+        }.get(api_code, reason or ('HTTP_ERROR' if http_status and http_status>=400 else 'INVALID_RESPONSE'))
+        self.info = dict(stage=stage, http_status=http_status, api_code=api_code,
+                         result_code=result_code, message=message,reason=reason)
+        super().__init__(message)
+
+
+class LocalOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 class KabuClient:
@@ -28,13 +49,16 @@ class KabuClient:
         self.ws_url = f"ws://localhost:{port}/kabusapi/websocket"
         self.token = None
         # ローカルAPIへの通信を外部プロキシへ送らない。
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), LocalOnly())
+        self.http_status = None
 
     def _request(self, method, path, body=None):
         allowed = ((method, path) in {("POST", "/token"), ("PUT", "/register")}
                    or (method == "GET" and re.fullmatch(r"/board/[0-9A-Z]{4}@1", path)))
         if not allowed:
             raise CollectorError("このプログラムでは許可されていないAPIです")
+        stage = 'token' if path == '/token' else ('board' if method=='GET' else 'register')
+        self.http_status = None
         headers = {"Content-Type": "application/json"}
         if path != "/token":
             if not self.token:
@@ -44,6 +68,7 @@ class KabuClient:
         request = urllib.request.Request(self.base + path, data, headers, method=method)
         try:
             with self.opener.open(request, timeout=10) as response:
+                self.http_status = getattr(response,'status',200)
                 result = json.load(response)
         except urllib.error.HTTPError as exc:
             # 応答全文は出さず、公開仕様の数値コードだけを表示する。
@@ -52,7 +77,7 @@ class KabuClient:
                 error_body = json.loads(exc.read(65536))
                 if isinstance(error_body, dict) and type(error_body.get("Code")) is int:
                     api_code = error_body["Code"]
-            except (ValueError, UnicodeError, OSError):
+            except (ValueError, UnicodeError, OSError, HTTPException):
                 pass
             finally:
                 exc.close()
@@ -67,23 +92,33 @@ class KabuClient:
                 4001013: "APIパスワードが一致しません。接続環境に対応するAPIパスワードを確認してください。",
                 4001017: "kabuステーションが未ログインです。ログイン後に再実行してください。",
             }
-            stage = "トークン取得" if path == "/token" else "情報取得・登録"
+            label = "トークン取得" if path == "/token" else "情報取得・登録"
             code_text = f" / Code {api_code}" if api_code is not None else ""
             hint = details.get(api_code, hints.get(exc.code, "kabuステーションの状態を確認してください。"))
-            raise CollectorError(f"{stage}: APIエラー HTTP {exc.code}{code_text}。{hint}") from None
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise CollectorError("接続できません。kabuステーションの起動・ログイン・API設定と接続環境を確認してください。") from None
+            raise RequestError(stage,f"{label}: APIエラー HTTP {exc.code}{code_text}。{hint}",exc.code,api_code) from None
+        except (OSError, HTTPException) as exc:
+            cause=getattr(exc,'reason',exc)
+            message=('応答タイムアウト' if isinstance(cause,TimeoutError) else
+                     '接続拒否。kabuステーションの起動とAPI設定を確認してください。' if isinstance(cause,ConnectionRefusedError)
+                     else 'ローカルAPIとの通信に失敗しました。')
+            reason=('TIMEOUT' if isinstance(cause,TimeoutError) else
+                    'CONNECTION_REFUSED' if isinstance(cause,ConnectionRefusedError) else 'CONNECTION_FAILED')
+            raise RequestError(stage,message,self.http_status,reason=reason) from None
         except (ValueError, UnicodeError):
-            raise CollectorError("APIから不正なJSON応答を受信しました") from None
+            raise RequestError(stage,"APIから不正なJSON応答を受信しました",self.http_status) from None
         if not isinstance(result, dict):
-            raise CollectorError("API応答の形式が不正です")
+            raise RequestError(stage,"API応答の形式が不正です",self.http_status)
         return result
 
     def authenticate(self, password):
+        self.token = None
         result = self._request("POST", "/token", {"APIPassword": password})
         token = result.get("Token")
-        if result.get("ResultCode") != 0 or not isinstance(token, str) or not token:
-            raise CollectorError("トークンを取得できませんでした")
+        rc=result.get("ResultCode")
+        code=result.get("Code")
+        if type(rc) is not int or rc != 0 or not isinstance(token,str) or not re.fullmatch(r'[!-~]+',token):
+            raise RequestError('token','ResultCode が不正です' if type(rc) is not int or rc!=0 else 'Token が欠落または不正です',
+                               self.http_status,code if type(code) is int else None,rc if type(rc) is int else None)
         self.token = token
 
     def board(self, symbol):
@@ -116,10 +151,10 @@ class Recorder:
             symbol TEXT, payload TEXT NOT NULL)""")
         self.db.commit()
 
-    def write(self, source, payload):
+    def write(self, source, payload, *, received_at=None):
         # 元の市場時刻をpayloadに残し、受信時刻は別に記録する。
         self.db.execute("INSERT INTO events (received_at, environment, source, symbol, payload) VALUES (?, ?, ?, ?, ?)",
-                        (datetime.now(timezone.utc).isoformat(), self.environment,
+                        (received_at or datetime.now(timezone.utc).isoformat(), self.environment,
                          source, payload.get("Symbol"), json.dumps(payload, ensure_ascii=False)))
         self.db.commit()
 

@@ -60,7 +60,7 @@ def classify(article, names):
                 name_evidence=matched_names, reasons=reasons)
 
 
-def snapshot(path):
+def snapshot(path,asof=None):
     # 最新の観測を選ぶが、分析時刻を公開時刻へ遡及させない。
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as db:
         db.row_factory = sqlite3.Row
@@ -68,11 +68,11 @@ def snapshot(path):
         rows = db.execute('''SELECT a.id,a.url,a.first_seen_at,a.body_status,
             o.title,o.publisher,o.published_at,o.date_quality,o.observed_at
             FROM articles a JOIN observations o ON o.rowid=(
-                SELECT rowid FROM observations WHERE article_id=a.id
+                SELECT rowid FROM observations WHERE article_id=a.id AND (? IS NULL OR julianday(observed_at)<=julianday(?))
                 ORDER BY observed_at DESC,rowid DESC LIMIT 1)
-            ORDER BY a.id''').fetchall()
+            ORDER BY a.id''',(asof,asof)).fetchall()
         matches = {}
-        for row in db.execute('SELECT article_id,symbol FROM matches ORDER BY symbol'):
+        for row in db.execute('SELECT article_id,symbol FROM matches WHERE ? IS NULL OR julianday(first_seen_at)<=julianday(?) ORDER BY symbol',(asof,asof)):
             matches.setdefault(row['article_id'], set()).add(row['symbol'])
         return [dict(row, symbols=sorted(matches.get(row['id'], []))) for row in rows]
 

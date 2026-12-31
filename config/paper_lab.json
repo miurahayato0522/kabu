@@ -1,0 +1,6 @@
+{
+  "config": "config/paper.json",
+  "model": "data/system_chart_model_v1",
+  "policy": "scoped",
+  "links": {}
+}

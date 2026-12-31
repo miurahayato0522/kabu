@@ -11,7 +11,7 @@ LABELS={'company':'企業名の記載（法人照合候補）','product':'事業
 
 def classify(article,company,relations,names):
     text=unicodedata.normalize('NFKC',article['title']+' '+article.get('body',''))
-    ambiguous=any(re.search(re.escape(unicodedata.normalize('NFKC',name))+r'(?:データ|ドコモ|東日本|西日本|銀行|証券|モバイル|ソリューション|自動車九州)',text) for name in names)
+    ambiguous=any(re.search(re.escape(unicodedata.normalize('NFKC',name))+r'(?:データ|ドコモ|東日本|西日本|銀行|証券|モバイル|ソリューション|自動車九州|生命)',text) for name in names)
     verified=[r for r in relations if r['state']=='確認済み']
     kind='unknown' if ambiguous else ('company' if names else 'industry');anchors=[]
     if not names:

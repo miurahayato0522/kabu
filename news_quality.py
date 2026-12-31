@@ -10,6 +10,22 @@ EVENTS=('決算','修正','提携','受注','訴訟','規制','建設','発表',
 
 def normalized(text):return re.sub(r'\s+','',unicodedata.normalize('NFKC',text))
 
+def company_match(name,text):
+    if name=='ライク':
+        return bool(re.search(r'(?<![ァ-ヶー])ライク(?![ァ-ヶー])',text))
+    return name in text
+
+
+def incidental(a):
+    text=normalized(a['title']+' '+a.get('body',''))
+    from news_triage import RULES
+    if any(word in text for terms in RULES.values() for word in terms):return False
+    if any(w in text for w in EVENTS+('業績','配当','売上','損失','利益','投資','契約','不正','事故','撤退','政策','為替','規制','資源','半導体','提供','製品','スポンサー','協賛','提訴','不祥事') if w!='発表'):
+        return False
+    return bool(('駅伝' in text and re.search(r'出走|区間配置|エントリー|選手紹介|[0-9]区|登録メンバー',text))
+                or ('お賽銭' in text and any(w in text for w in ('アンケート','調べ','調査'))))
+
+
 def classify(a,c,now):
     title=a['title'].split(' - ')[0];text=title+' '+a.get('body','');url=a.get('url','')
     named=[]
@@ -18,7 +34,7 @@ def classify(a,c,now):
         mention_text=text.replace('日立市','') if code=='6501' else text
         if code=='9432' and any(w in text for w in ('NTTデータ','ＮＴＴデータ','NTTドコモ')) and not any(w in text for w in ('9432','NTTグループ','ＮＴＴグループ')):
             continue  # Subsidiary mentions alone do not prove parent-company impact.
-        if any(n and (re.search(r'(?<![A-Za-z])'+re.escape(n)+r'(?![A-Za-z])',mention_text) if n.isascii() else n in mention_text) for n in names):named.append(code)
+        if any(n and (re.search(r'(?<![A-Za-z])'+re.escape(n)+r'(?![A-Za-z])',mention_text) if n.isascii() else company_match(n,mention_text)) for n in names):named.append(code)
     # Discovery can recognise a registered, non-watched company without sending the
     # whole registry to an LLM.  Use title-only, reasonably specific names: article
     # bodies often contain broad lists and short aliases are too ambiguous here.
@@ -26,7 +42,7 @@ def classify(a,c,now):
     if registry:
         for row in registry.select(title,[]):
             names=[row['name']]+row.get('aliases',[])
-            if any(len(normalized(name)) >= 3 and name in title for name in names):
+            if any(len(normalized(name)) >= 3 and company_match(name,title) for name in names):
                 named.append(row['symbol'])
     named=sorted(set(named))
     from company_graph import local_topics
@@ -35,7 +51,8 @@ def classify(a,c,now):
     reason=None
     # Event language overrides a title keyword; explicit board URLs remain references.
     path=urlsplit(url).path.lower()
-    if '/bbs/' in path or '/messageboard' in path:reason='MESSAGE_BOARD'
+    if incidental(a):reason='INCIDENTAL_SPORT_SURVEY'
+    elif '/bbs/' in path or '/messageboard' in path:reason='MESSAGE_BOARD'
     elif not any(w in title for w in EVENTS):
         for words,code in [(('基準価額','基準価格'),'FUND_INFORMATION_PAGE'),(('掲示板',),'MESSAGE_BOARD'),
             (('株価情報','株価・株式','板情報','株価チャート'),'PRICE_INFORMATION_PAGE'),

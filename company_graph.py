@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from system_data import readonly,stamp,encode,digest
 
 TOPICS={
-    'rare_earth':['レアアース','希土類'], 'semiconductor':['半導体'],
+    'rare_earth':['レアアース','希土類'], 'resources':['資源発見','資源を発見'], 'semiconductor':['半導体'],
     'ai':['人工知能','生成AI','AI'], 'telecom':['通信','ネットワーク'], 'tobacco':['たばこ','タバコ'],
     'banking':['銀行','日銀','FRB','政策金利','金融政策'],
     'real_estate':['不動産','政策金利','金融政策'],
@@ -92,7 +92,8 @@ def discover(article,topic_ids,registry):
     found=[]
     for c in registry:
         names=[c['name']]+c['aliases']
-        named=[name for name in names if name in text]
+        from news_quality import company_match
+        named=[name for name in names if company_match(name,text)]
         relations=[r for r in c['relations'] if named or r['topic'] in topic_ids]
         if not named and not relations:continue
         verified=[r for r in relations if r['state']=='確認済み']

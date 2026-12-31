@@ -1,5 +1,7 @@
 # kabuステーション 株価収集基盤
 
+[仮想比較 A〜D、スマホ向け状態表示、企業行動の一括確認](docs/PAPER_LAB.md)
+
 [年末点検・隔離売買試験・企業行動とRSS再試行の手順](docs/PAPER_RECOVERY.md)
 
 ~~~powershell

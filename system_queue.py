@@ -26,10 +26,14 @@ def priority(article):
     return score+article.get('quality',{}).get('priority',0)*10
 
 
+def queue_id(article,c):
+    return digest([article['title'],article.get('body'),article.get('published_at'),article['symbols'],c['llm'],'impact-v1'])
+
+
 def refresh_queue(db, articles, c, now):
     db.execute('CREATE TABLE IF NOT EXISTS queue_exclusions(id TEXT PRIMARY KEY,reason TEXT,at TEXT)')
     for article in articles:
-        ident=digest([article['title'],article.get('body'),article.get('published_at'),article['symbols'],c['llm'],'impact-v1'])
+        ident=queue_id(article,c)
         db.execute('INSERT OR IGNORE INTO analysis_queue VALUES (?,?,?,?)',
                    (ident,encode(article),'pending',now.isoformat()))
     pending=[]

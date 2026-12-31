@@ -120,18 +120,19 @@ def candidates(c,now):
     from news_triage import snapshot,RULES
     from news_documents import snapshot as documents
     from news_ai import headline
-    rows=snapshot(c['paths']['news']) if Path(c['paths']['news']).is_file() else []
+    rows=snapshot(c['paths']['news'],now.isoformat()) if Path(c['paths']['news']).is_file() else []
     by_url={r['url']:r for r in rows}
     if Path(c['paths']['documents']).is_file():
         for r in documents(c['paths']['documents']):
-            by_url[r['url']]=r
+            if all(not r.get(k) or stamp(r[k])<=now for k in ('first_seen_at','observed_at','body_received_at')):
+                by_url[r['url']]=r
     groups={}
     for r in by_url.values():
         if not r.get('first_seen_at') or not 0<=(now-stamp(r['first_seen_at'])).total_seconds()<=7*86400:
             continue
         text=r['title']+' '+r.get('body','')
         important=any(word in text for words in RULES.values() for word in words) or any(word in text for word in c['market_keywords'])
-        if not important:
+        if not important and not any(w in text for w in ('資源発見','資源を発見','半導体政策')):
             continue
         scopes=[s for s in r['symbols'] if s.startswith('@')]
         symbols=sorted(set(r['symbols']) & set(c['symbols']))
@@ -139,10 +140,12 @@ def candidates(c,now):
             symbols=sorted(c['symbols'])  # AI must prove relation; macro does not imply direct impact.
         if not symbols:
             continue
-        r=dict(r,symbols=symbols,scope_tags=scopes or ['company'],analyze_impact=True)
+        r=dict(r,matched_codes=sorted(set(r['symbols']) & set(c['symbols'])),symbols=symbols,scope_tags=scopes or ['company'],analyze_impact=True)
         key=digest([headline(r),r.get('body'),r.get('published_at'),r.get('publisher')])
         if key in groups:
             groups[key]['symbols']=sorted(set(groups[key]['symbols'])|set(symbols))
+            for field in ('scope_tags','matched_codes'):
+                groups[key][field]=sorted(set(groups[key][field]+r[field]))
         else:
             groups[key]=r
     return [groups[k] for k in sorted(groups)]

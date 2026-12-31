@@ -59,7 +59,8 @@ def record_error(path, error):
                    (digest([now,'error',error]),'ERROR',now,encode({'error':error})))
 
 
-def step(path, bars, ticks_path, strategy, account, now=None, stop_new=False, actions=None, daily_once=False):
+def step(path, bars, ticks_path, strategy, account, now=None, stop_new=False, actions=None, daily_once=False,buy_blocks=None):
+    buy_blocks=buy_blocks or {}
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise ValueError('Paper time requires timezone')
@@ -139,7 +140,13 @@ def step(path, bars, ticks_path, strategy, account, now=None, stop_new=False, ac
             account.limits = replace(account.limits, stop_new=True)
         for d in sorted(pending, key=lambda d:(d['action']!='SELL',d['prediction']['symbol'])):
             symbol = d['prediction']['symbol']
-            if d['action']=='BUY' and symbol in corporate_blocks:
+            if d['action']=='BUY' and (symbol in corporate_blocks or symbol[:4] in buy_blocks):
+                if daily_once and symbol[:4] in buy_blocks:
+                    # A cancelled, unfilled candidate may be reevaluated after clearance.
+                    pred=d['prediction']
+                    refs=sorted(r for r in pred['refs'] if r.startswith('event:'))
+                    decision_keys.discard(digest([symbol,histories[symbol][-1].day,strategy.name,refs,pred['direction'],pred['error']]))
+                    consumed_events.difference_update(symbol+':BUY:'+ref for ref in refs)
                 # Do not carry a formerly eligible request across a later
                 # per-symbol corporate-action block.
                 continue
@@ -153,11 +160,16 @@ def step(path, bars, ticks_path, strategy, account, now=None, stop_new=False, ac
                 continue
             p = strategy.predict(histories[s], now.isoformat())
             d = decide(p, account.positions.get(s,0))
+            if s[:4] in buy_blocks:
+                if d['action']=='BUY':d['action']='NO_TRADE'
+                d['prediction']['reasons'].extend(sorted({r['cause'] for r in buy_blocks[s[:4]]}))
             if s in corporate_blocks and d['action']=='BUY':
                 d['action']='NO_TRADE'
                 d['prediction']['reasons'].append('Corporate action unconfirmed for this symbol; new paper buy blocked')
             event_refs=sorted(r for r in p.refs if r.startswith('event:'))
             key=digest([s,histories[s][-1].day,strategy.name,event_refs,p.direction,p.error])
+            if s[:4] in buy_blocks or s in corporate_blocks:
+                key=digest([key,'blocked'])
             if daily_once and key in decision_keys:
                 continue
             decision_keys.add(key)
@@ -181,7 +193,8 @@ def step(path, bars, ticks_path, strategy, account, now=None, stop_new=False, ac
                         price=marks[s],unrealized=q*marks[s]-account.costs[s],
                         opened_at=opened.get(s),valued_at=now.isoformat()) for s,q in account.positions.items() if q}
         record = dict(at=now.isoformat(), mode='forward_saved_ticks_simulation', decisions=decisions,
-            new_buys_blocked=bool(stop_new),corporate_action_blocks=corporate_blocks,
+            new_buys_blocked=bool(stop_new or len(buy_blocks)==len(groups)),corporate_action_blocks=corporate_blocks,
+            news_blocks=buy_blocks,
             orders=account.orders[old_orders:], fills=account.fills[old_fills:], pending=keep,
             cash=account.cash, positions=account.positions, equity=value,
             realized=account.realized, unrealized=value-account.cash-sum(account.costs.values()),

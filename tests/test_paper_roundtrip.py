@@ -52,6 +52,11 @@ class RoundTrip(unittest.TestCase):
         llm=Mock(return_value=response())
         hooks=dict(news=news,llm=llm)
         ledger=c['paths']['ledger']
+        from paper_lab import advance
+        labroot=Path(ledger).parent
+        isolated=patch('paper_lab.ROOT',labroot)
+        isolated.start()
+        self.addCleanup(isolated.stop)
         with patch.dict('os.environ',OPENAI_API_KEY='fake',KABU_API_PASSWORD='fake'),patch(
             'kabu_collector.KabuClient',return_value=client),patch('yahoo_history.fetch_frame',side_effect=frame),patch(
             'yahoo_history.datetime') as dt,patch('daily_updates.datetime') as dd,patch(
@@ -65,6 +70,19 @@ class RoundTrip(unittest.TestCase):
                     verified_at=self.now.isoformat(),kind='none',factor=1,evidence='isolated fixture')])
                 for i in range(3):
                     Runtime(c,hooks,lambda:self.now).cycle()
+                    for m in ('A','C'):
+                        trial=advance(c,m,'scoped',{},None,self.now)
+                        if i==1:self.assertEqual(trial['fills'][0]['side'],side)
+                        if day==41 and i==2:self.assertAlmostEqual(trial['realized'],889.45)
+                    if day==40:
+                        # Inject a failure only in the independent strict ledger before fill.
+                        from paper_lab import gates
+                        news,blocks,good=gates(c,self.now,'strict',{})
+                        if i==1:blocks={'7203':[dict(cause='RSS_failed')]}
+                        with patch('paper_lab.gates',return_value=(news,blocks,good)):
+                            strict=advance(c,'C','strict',{},None,self.now)
+                        self.assertFalse(strict['fills'])
+                        self.assertEqual(bool(strict['pending']),i!=1)
                     record=report(ledger)[-1]
                     self.assertEqual(record['kind'],'STEP',record)
                     if i==0:
